@@ -1,0 +1,8 @@
+[
+  "src/db/mongo.ts(92,5): error TS2322: Type '{ type: (typeof Schema.Types.Mixed)[]; default: never[]; }' is not assignable to type 'SchemaDefinitionProperty<Record<string, unknown>[], IResearchSession, Document<unknown, {}, FlatRecord<IResearchSession>, {}, DefaultSchemaOptions> & FlatRecord<...> & Required<...> & { ...; }> | undefined'.\r",
+  "src/db/redis.ts(11,12): error TS2709: Cannot use namespace 'Redis' as a type.\r",
+  "src/db/redis.ts(13,29): error TS2709: Cannot use namespace 'Redis' as a type.\r",
+  "src/db/redis.ts(16,17): error TS2351: This expression is not constructable.\r",
+  "src/db/redis.ts(26,24): error TS7006: Parameter 'err' implicitly has an 'any' type.\r",
+  "src/index.ts(100,40): error TS7006: Parameter '_req' implicitly has an 'any' type.\r"
+]

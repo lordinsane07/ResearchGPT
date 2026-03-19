@@ -1,0 +1,11 @@
+{
+  "venvPath": ".",
+  "venv": ".venv",
+  "extraPaths": ["ml_service"],
+  "executionEnvironments": [
+    {
+      "root": "ml_service",
+      "extraPaths": ["."]
+    }
+  ]
+}

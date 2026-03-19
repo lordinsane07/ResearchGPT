@@ -1,0 +1,284 @@
+You are a senior AI engineer working inside AntiGravity IDE on an existing project called ResearchGPT — an agentic research intelligence system.
+
+The current codebase already has:
+- A 6-agent pipeline: Planner → Retrieval → Analysis → Reasoning → Synthesis → Memory
+- Multi-source retrieval (MongoDB Atlas Vector Search + arXiv + Semantic Scholar)
+- LLM routing: Grok-3 primary, Gemini Flash 2.0 fallback (llm_router.py)
+- Nomic embeddings via Ollama (768-dim, nomic_embed.py)
+- WebSocket streaming + BullMQ job queue
+- React 18 + TypeScript + Tailwind frontend with 5-tab results view
+
+Your job is to implement ALL of the following missing capabilities, one by one, as working production code. Do not stub or skip. Each item below is a real missing feature.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 1 — ITERATIVE RESEARCH LOOP (ml_service/pipeline.py)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Replace the single-pass pipeline with a closed feedback loop.
+
+After Agent 4 (Reasoning) runs:
+  - Count sub-tasks from ResearchPlan with fewer than 2 supporting sources → these are open gaps
+  - If open gaps > 0 AND iteration_count < 3:
+      → re-run Agent 2 (Retrieval) with gap-focused keywords
+      → re-run Agent 3 (Analysis) on new docs only
+      → re-run Agent 4 (Reasoning) merging old + new findings
+      → increment iteration_count
+  - Stop when: open gaps == 0 OR iteration_count == 3 OR cosine similarity between
+    current insight embedding and previous > 0.97 (convergence)
+  - Emit WebSocket event: { type: "loop_iteration", iteration: N, gaps_remaining: M }
+
+Add to schemas.py:
+  class PipelineState(BaseModel):
+      iteration_count: int = 0
+      convergence_score: float = 0.0
+      gaps_remaining: int = 0
+      is_converged: bool = False
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 2 — HYPOTHESIS GENERATION ENGINE (ml_service/agents/hypothesis.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Create a new Agent 4b: HypothesisAgent that runs after ReasoningAgent.
+
+Input: StructuredInsights (contradictions + consensus + research_gaps)
+Output: HypothesisSet {
+  hypotheses: list[Hypothesis]
+}
+Where Hypothesis = {
+  statement: str,           # one testable sentence
+  confidence: float,        # 0.0–1.0
+  novelty_score: float,     # 0.0–1.0, estimated distance from existing consensus
+  supporting_sources: list[str],
+  contradicting_sources: list[str],
+  dependency_claims: list[str]  # existing findings this hypothesis builds on
+}
+
+Implementation:
+  - Cluster contradictions by theme (use embed() + k-means with k=min(5, len(contradictions)))
+  - For each cluster: call llm_router.call_llm() with prompt asking it to propose
+    one testable hypothesis that could explain or resolve the contradiction cluster
+  - Estimate novelty_score as: 1 - max_cosine_similarity(hypothesis_embedding, consensus_embeddings)
+  - Validate all outputs with Pydantic
+  - Insert HypothesisAgent into pipeline between Reasoning and Synthesis
+  - Synthesis agent must incorporate hypotheses into literature review output
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 3 — EVIDENCE QUALITY MODEL (ml_service/agents/evidence_scorer.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Create EvidenceScorerAgent that runs in parallel with AnalysisAgent.
+
+Input: RankedDocuments[]
+Output: EvidenceScores { doc_id → EvidenceScore }
+Where EvidenceScore = {
+  quality_score: float,       # 0.0–1.0 composite
+  citation_authority: float,  # normalized citation count (log scale)
+  recency_score: float,       # decay: 1.0 for current year, 0.5 at 5 years, 0.1 at 15+
+  methodology_tier: str,      # "meta-analysis" | "rct" | "observational" | "theoretical" | "preprint"
+  sample_size_score: float    # 0.0 if unknown, log(n)/log(10000) capped at 1.0
+}
+
+Methodology tier extraction: use llm_router.call_llm() with json_mode=True on abstract.
+Citation authority: fetch from Semantic Scholar API (citationCount field, already in retrieval).
+Recency decay: score = max(0.1, 1 - 0.09 * (current_year - doc.year))
+Composite: quality_score = 0.35*citation_authority + 0.25*recency_score + 0.25*methodology_tier_weight + 0.15*sample_size_score
+
+Expose quality_score on every ExtractedFinding as evidence_quality: float.
+Display as colored badge in frontend (green > 0.7, amber 0.4–0.7, red < 0.4).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 4 — RESEARCH NOVELTY DETECTION (ml_service/agents/novelty.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Create NoveltyAnalyzer that runs after HypothesisAgent.
+
+Input: HypothesisSet + RankedDocuments[]
+Output: NoveltyReport {
+  topic_density: float,           # 0.0 (sparse) to 1.0 (saturated)
+  opportunity_zones: list[str],   # plain-language descriptions of low-density areas
+  novelty_scores: dict[str, float] # hypothesis_statement → novelty score
+  saturation_warning: bool        # True if topic_density > 0.85
+}
+
+Implementation:
+  - Embed all retrieved doc titles+abstracts → 768-dim vectors
+  - Embed all hypothesis statements
+  - Compute pairwise cosine similarity matrix across docs
+  - topic_density = mean of top-quartile similarities (how clustered the space is)
+  - opportunity_zones: embed the research_gaps from ReasoningAgent, find which gap
+    embeddings have the lowest average similarity to existing docs → these are the
+    most novel directions. Return top 3 as plain English strings.
+  - Add NoveltyReport to ResearchOutputs and display in Results tab as "Research Landscape" section.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 5 — RESEARCH STRATEGY GENERATOR (ml_service/agents/strategy.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Create StrategyAgent that runs after NoveltyAnalyzer.
+
+Input: HypothesisSet + NoveltyReport + ResearchPlan
+Output: ResearchStrategy {
+  experiment_designs: list[ExperimentDesign]
+}
+Where ExperimentDesign = {
+  hypothesis: str,
+  experiment_type: str,       # "ablation" | "benchmark" | "survey" | "case_study" | "simulation"
+  suggested_datasets: list[str],
+  baseline_models: list[str],
+  evaluation_metrics: list[str],
+  estimated_effort: str       # "1 week" | "1 month" | "3+ months"
+  expected_contribution: str  # one sentence
+}
+
+Implementation:
+  - For each high-confidence hypothesis (confidence > 0.6):
+    call llm_router.call_llm() with structured prompt asking for experiment design
+  - Use json_mode=True, validate with Pydantic
+  - Add as new tab "Research Strategy" in frontend Results view (6th tab)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 6 — LONG-TERM KNOWLEDGE SYNTHESIS (ml_service/agents/memory.py — EXTEND)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Extend the existing MemoryAgent to maintain a cross-session knowledge model.
+
+Add to memory_store collection:
+  globalKnowledgeGraph: {
+    nodes: [{ id, label, type: "claim"|"topic"|"hypothesis", confidence, first_seen, last_updated }],
+    edges: [{ source, target, relation: "supports"|"contradicts"|"extends"|"requires" }]
+  }
+  contradictionLog: [{ claim_a, claim_b, source_a, source_b, session_id, resolution_status: "open"|"resolved" }]
+  theoryEvolution: [{ topic, versions: [{ session_id, summary, timestamp }] }]
+
+After each session:
+  - Merge new session's evidenceGraph nodes/edges into globalKnowledgeGraph
+  - Detect if any new findings resolve previously open contradictions → update resolution_status
+  - Append new theory version if session significantly changes understanding of a topic
+    (measure: cosine similarity between old and new topic summary embedding < 0.85)
+  - Feed globalKnowledgeGraph summary (top 10 nodes by degree centrality) to Agent 1 Planner
+    as additional context on next session
+
+Expose GET /api/memory/knowledge-graph endpoint returning the full globalKnowledgeGraph.
+Render it in the Memory Sidebar using React Flow (already in spec).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 7 — META-COGNITION AGENT (ml_service/agents/metacognition.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Create MetaCognitionAgent that runs after Synthesis as a quality gate.
+
+Input: full ResearchOutputs + PipelineState
+Output: QualityReport {
+  overall_confidence: float,          # 0.0–1.0
+  weak_conclusions: list[str],        # synthesis claims with insufficient backing
+  retrieval_sufficiency: float,       # ratio of sub-tasks covered by >= 2 sources
+  uncertainty_flags: list[str],       # specific claims flagged as uncertain
+  recommended_depth_increase: bool,   # True if sufficiency < 0.7
+  missing_source_types: list[str]     # e.g. ["empirical studies", "recent papers post-2023"]
+}
+
+Implementation:
+  - retrieval_sufficiency = covered_subtasks / total_subtasks
+  - weak_conclusions: for each synthesis paragraph, embed it and compute
+    max similarity to supporting findings. If max_sim < 0.65, flag as weak.
+  - Call llm_router.call_llm() once to identify uncertainty_flags and missing_source_types
+  - Display QualityReport as a collapsible "Research Quality" banner at top of Results view
+    - Green banner if overall_confidence > 0.75
+    - Amber banner with specific warnings if 0.5–0.75
+    - Red banner with retry recommendation if < 0.5
+  - If recommended_depth_increase is True, show a "Run deeper analysis" button that
+    re-triggers the pipeline with depth="deep"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 8 — MULTI-MODAL CONTENT EXTRACTION (ml_service/agents/multimodal.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Extend PDF ingestion pipeline to extract structured content beyond plain text.
+
+In the ingestion pipeline (POST /api/documents/upload):
+  After PDF text extraction, also run:
+  1. Table extraction: use pdfplumber to extract tables as JSON arrays
+  2. Figure detection: use pdfplumber to detect image regions, store bounding boxes + page number
+  3. Equation detection: regex scan for LaTeX-style or inline math patterns → store as strings
+  4. Section structure: extract heading hierarchy (H1/H2/H3) from font size analysis
+
+Store in documents collection:
+  extractedTables: [{ page, headers, rows: [[str]] }]
+  figureLocations: [{ page, bbox, caption }]
+  equations: [str]
+  sectionStructure: [{ level, title, page }]
+
+In AnalysisAgent: if doc has extractedTables, include table summaries in the analysis prompt.
+In SynthesisAgent: when generating comparative analysis, prefer structured table data over
+  prose when available.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 9 — RESEARCH LIFECYCLE TRACKER (backend/src/routes/lifecycle.ts — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Add a lightweight research project tracker on top of the existing session system.
+
+New MongoDB collection: research_projects
+  {
+    _id: ObjectId,
+    userId: ObjectId,
+    title: str,
+    hypothesis: str,           # the primary hypothesis being investigated
+    status: "exploring" | "hypothesis_formed" | "validating" | "concluded",
+    linkedSessions: [ObjectId],
+    milestones: [{ label, completed: bool, session_id, created_at }],
+    notes: str,
+    createdAt: Date,
+    updatedAt: Date
+  }
+
+New endpoints:
+  POST   /api/projects                         → create project
+  GET    /api/projects                         → list user's projects
+  GET    /api/projects/:id                     → get project + linked sessions
+  PATCH  /api/projects/:id                     → update status / notes / milestones
+  POST   /api/projects/:id/link/:sessionId     → link a session to a project
+
+Frontend: Add "Projects" view accessible from Memory Sidebar.
+  Show project card with: hypothesis, status badge, milestone checklist, linked sessions list.
+  Allow user to mark milestones complete and update status via dropdown.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+FIX 10 — DYNAMIC AGENT ORCHESTRATION (ml_service/orchestrator.py — NEW FILE)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Replace the hardcoded sequential pipeline with a dynamic task graph executor.
+
+Design:
+  - Each agent registers itself with: name, input_schema, output_schema, dependencies[]
+  - Orchestrator builds a DAG from registered agents + their dependencies
+  - Agents with no unresolved dependencies run in parallel via asyncio.gather()
+  - Outputs flow automatically to dependent agents via a shared context dict
+  - New agents (HypothesisAgent, EvidenceScorerAgent, NoveltyAnalyzer, StrategyAgent,
+    MetaCognitionAgent) register themselves — no manual wiring in pipeline.py
+
+Implementation:
+  class AgentRegistry:
+      agents: dict[str, BaseAgent]
+      def register(self, agent: BaseAgent): ...
+      def build_dag(self) -> dict[str, list[str]]: ...  # name → dependencies
+
+  class Orchestrator:
+      async def run(self, query: str, context: dict) -> dict:
+          # topological sort → parallel execution of ready agents
+          # stream per-agent status via WebSocket
+          # collect all outputs into final ResearchOutputs
+
+  BaseAgent interface:
+      name: str
+      dependencies: list[str]
+      async def run(self, context: dict) -> dict: ...
+
+Migrate all existing agents (Planner, Retrieval, Analysis, Reasoning, Synthesis, Memory)
+to implement BaseAgent. Remove pipeline.py hardcoded sequence. Wire everything through Orchestrator.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+GENERAL RULES FOR ALL FIXES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+- Use llm_router.call_llm() for every LLM call. Never call Grok or Gemini directly.
+- Use nomic_embed.embed() for every embedding. Never call Ollama directly outside that file.
+- All new agent outputs must be validated with Pydantic models defined in schemas.py.
+- All new agents must be async with proper try/except and error logging.
+- All new API endpoints must be protected with existing JWT middleware.
+- All new MongoDB fields must be backward-compatible (optional with defaults).
+- No dead code, no TODOs, no placeholder comments. Implement fully.
+- After each fix, run the existing test suite and fix any breakage before proceeding.
+
+Start with Fix 10 (Orchestrator) first because Fixes 1–9 all plug into it.
+Then implement Fix 1, then Fix 7 (MetaCognition), then Fixes 2–6 in order, then Fix 8, then Fix 9.
+Commit after each fix with a clear commit message.
